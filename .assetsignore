@@ -1,3 +1,11 @@
 functions/
 worker.js
 wrangler.jsonc
+
+auth.js
+auth.sql
+.dev.vars*
+.env*
+.wrangler/
+node_modules/
+.git/
