@@ -28,17 +28,29 @@ function credentials(env){
  if(/^SK[0-9a-f]{32}$/i.test(env.TWILIO_API_KEY||'')&&env.TWILIO_API_SECRET)
   return [env.TWILIO_API_KEY,env.TWILIO_API_SECRET];
  if(/^AC[0-9a-f]{32}$/i.test(env.TWILIO_ACCOUNT_SID||'')&&env.TWILIO_AUTH_TOKEN)
-  return [env.TWILIO_ACCOUNT_SID,env.TWILIO_AUTH_TOKEN];
+  return [env.TWILIO_ACCOUNT_SID,env.TWILIO_AUTH_TOKEN.trim()];
  return null;
 }
 const deliveredVia=(requested,actual)=>requested===actual||(requested==='sms'&&actual==='rcs');
 async function provider(env,path,form){
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),12000);
+ try{
  const res=await fetch('https://verify.twilio.com/v2/Services/'+env.VERIFY_SERVICE_SID+'/'+path,{
   method:'POST',redirect:'error',headers:{Authorization:'Basic '+btoa(credentials(env).join(':')),
-  'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString(),signal:AbortSignal.timeout(10000)
+  'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString(),signal:controller.signal
  });
- if(!res.ok)return {http:res.status};
- return res.json();
+ if(!res.ok){
+  const http=res.status;
+  if(http===401)return {http,problem:'provider_auth'};
+  if(http===403)return {http,problem:'provider_access'};
+  if(http===404&&path==='Verifications')return {http,problem:'provider_service'};
+  if(http>=500)return {http,problem:'provider_unavailable'};
+  return {http};
+ }
+ return await res.json();
+ }catch{return {problem:controller.signal.aborted?'provider_timeout':'provider_connection'}}
+ finally{clearTimeout(timer)}
 }
 async function chargeLimit(db,kind,ip,address,now,env){
  if(kind==='start'){
@@ -110,6 +122,7 @@ export async function handleAuth(request,env,ctx){
    }
    return ok();
   }
+  if(!env.TWILIO_API_KEY&&env.TWILIO_AUTH_TOKEN&&/[^\x21-\x7e]/.test(env.TWILIO_AUTH_TOKEN.trim()))return fail('provider_auth',503);
   if(!/^VA[0-9a-f]{32}$/i.test(env.VERIFY_SERVICE_SID||'')||!credentials(env))return fail('not_configured',503);
   const size=Number(request.headers.get('content-length')||0);
   if(size>2048)return fail('format',413);
@@ -130,6 +143,7 @@ export async function handleAuth(request,env,ctx){
   if(!await chargeLimit(db,action,ip,recipient,now,env))return fail('rate_limited',429);
   if(action==='start'){
    const v=await provider(env,'Verifications',{To:destination,Channel:channel});
+   if(v.problem)return fail(v.problem,502);
    if(v.http===429)return fail('rate_limited',429);
    if(v.status!=='pending'||!/^VE[a-f0-9]{32}$/i.test(v.sid)||!deliveredVia(channel,v.channel)||canonical(channel,v.to)!==destination)return fail('delivery_failed',502);
    const id=random();
@@ -140,6 +154,7 @@ export async function handleAuth(request,env,ctx){
   const challenge=await db.prepare('UPDATE customer_challenges SET attempts=attempts+1 WHERE id=? AND recipient=? AND attempts<5 AND expires>? RETURNING sid').bind(body.challenge,recipient,now).first();
   if(!challenge)return fail('invalid_code');
   const check=await provider(env,'VerificationCheck',{VerificationSid:challenge.sid,Code:body.code});
+  if(check.problem)return fail(check.problem,502);
   if(check.http===429)return fail('rate_limited',429);
   if(check.status!=='approved'||check.sid!==challenge.sid||!deliveredVia(channel,check.channel)||canonical(channel,check.to)!==destination)return fail('invalid_code');
   const used=await db.prepare('DELETE FROM customer_challenges WHERE id=? AND recipient=? AND expires>? RETURNING sid').bind(body.challenge,recipient,Math.floor(Date.now()/1000)).first();
