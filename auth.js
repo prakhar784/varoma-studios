@@ -37,11 +37,12 @@ async function provider(env,path,form){
  const timer=setTimeout(()=>controller.abort(),12000);
  try{
  const res=await fetch('https://verify.twilio.com/v2/Services/'+env.VERIFY_SERVICE_SID+'/'+path,{
-  method:'POST',redirect:'error',headers:{Authorization:'Basic '+btoa(credentials(env).join(':')),
+  method:'POST',redirect:'manual',headers:{Authorization:'Basic '+btoa(credentials(env).join(':')),
   'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString(),signal:controller.signal
  });
  if(!res.ok){
   const http=res.status;
+  if(http>=300&&http<400)return {http,problem:'provider_access'};
   if(http===401)return {http,problem:'provider_auth'};
   if(http===403)return {http,problem:'provider_access'};
   if(http===404&&path==='Verifications')return {http,problem:'provider_service'};
